@@ -195,6 +195,15 @@ class JsonRpcRegistry:
             "message": "\n".join(traceback.format_exception(e)).strip() + "\n\nPlease report a bug!",
         }
 
+    @staticmethod
+    def _try_parse_json_string(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+
     def _call(self, method: str, params: Any) -> Any:
         if method not in self.methods:
             raise JsonRpcException(-32601, f"Method '{method}' not found")
@@ -293,11 +302,8 @@ class JsonRpcRegistry:
                     # To work around this, if the expected type is a Union
                     # that does not include str, and the provided value is
                     # a str, we try to parse it as JSON first.
-                    if type(str) not in args and isinstance(value, str):
-                        try:
-                            value = json.loads(value)
-                        except json.JSONDecodeError:
-                            pass
+                    if str not in args and isinstance(value, str):
+                        value = self._try_parse_json_string(value)
 
                     for arg_type in args:
                         if arg_type is type(None):
@@ -328,6 +334,8 @@ class JsonRpcRegistry:
 
                 # Handle generic types (list[X], dict[K,V])
                 if origin is not None:
+                    if origin is not str and isinstance(value, str):
+                        value = self._try_parse_json_string(value)
                     if not isinstance(value, origin):
                         raise JsonRpcException(
                             -32602,
@@ -338,6 +346,8 @@ class JsonRpcRegistry:
 
                 # Handle TypedDict (must check before basic types)
                 if is_typeddict(expected_type):
+                    if isinstance(value, str):
+                        value = self._try_parse_json_string(value)
                     if not isinstance(value, dict):
                         raise JsonRpcException(
                             -32602,

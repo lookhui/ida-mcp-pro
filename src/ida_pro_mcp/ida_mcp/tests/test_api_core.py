@@ -201,6 +201,15 @@ def test_int_convert_non_ascii():
 
 
 @test()
+def test_int_convert_accepts_value_alias():
+    """int_convert accepts common value aliases instead of only the canonical text key."""
+    result = int_convert({"value": "0x41"})
+    assert_is_list(result, min_length=1)
+    assert_ok(result[0], "result")
+    assert result[0]["result"]["decimal"] == "65"
+
+
+@test()
 def test_list_funcs_returns_non_empty_page_of_functions():
     """list_funcs returns a non-empty page and every function round-trips through lookup_funcs."""
     result = list_funcs({"offset": 0, "count": 10})
@@ -404,6 +413,29 @@ def test_entity_query_functions_sort_by_size():
     assert_has_keys(page, "kind", "data", "next_offset", "total", "error")
     sizes = [int(str(item["size"]), 0) for item in page["data"]]
     assert sizes == sorted(sizes, reverse=True)
+
+
+@test()
+def test_entity_query_accepts_entity_alias_and_nested_filter():
+    """entity_query accepts AI-friendly alias fields and nested filter objects."""
+    fn_addr = get_any_function()
+    if not fn_addr:
+        skip_test("binary has no functions")
+
+    fn = lookup_funcs(fn_addr)[0]["fn"]
+    needle = fn["name"][: max(1, min(4, len(fn["name"])))]
+    result = entity_query(
+        {
+            "entity": "function",
+            "filter": {"name_contains": needle},
+            "limit": 10,
+        }
+    )
+    assert_is_list(result, min_length=1)
+    page = result[0]
+    assert page["kind"] == "functions"
+    assert page["error"] is None
+    assert any(item["name"] == fn["name"] for item in page["data"])
 
 
 @test()

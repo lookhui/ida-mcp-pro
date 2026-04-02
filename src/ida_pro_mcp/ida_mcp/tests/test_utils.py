@@ -46,9 +46,11 @@ def test_utils_normalize_helpers():
     """Input normalization helpers handle strings, lists and JSON payloads."""
     assert normalize_list_input("a, b, c") == ["a", "b", "c"]
     assert normalize_list_input(["a", "b"]) == ["a", "b"]
+    assert normalize_list_input('["a", "b"]') == ["a", "b"]
     assert normalize_dict_list({"x": 1}) == [{"x": 1}]
     assert normalize_dict_list("a,b", lambda s: {"v": s}) == [{"v": "a"}, {"v": "b"}]
     assert normalize_dict_list('[{"x":1}]') == [{"x": 1}]
+    assert normalize_dict_list('["a","b"]', lambda s: {"v": s}) == [{"v": "a"}, {"v": "b"}]
 
 
 @test(binary="crackme03.elf")

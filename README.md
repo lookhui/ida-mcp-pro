@@ -1,367 +1,297 @@
 # IDA Pro MCP
+基于mrexodia/ida-pro-mcp的二次开发版本
 
-Simple [MCP Server](https://modelcontextprotocol.io/introduction) to allow vibe reversing in IDA Pro.
+一个面向 IDA Pro 的 [Model Context Protocol](https://modelcontextprotocol.io/introduction) 服务端与插件集合，让支持 MCP 的客户端可以直接读取、分析、修改和调试 IDA 中的样本。
 
-https://github.com/user-attachments/assets/6ebeaa92-a9db-43fa-b756-eececce2aca0
+这个仓库现在已经不是“只能本地跑通的实验代码”状态，而是按“别人 `git clone` 下来就能安装使用”来整理的版本。仓库里同时包含：
 
-The binaries and prompt for the video are available in the [mcp-reversing-dataset](https://github.com/mrexodia/mcp-reversing-dataset) repository.
+- 可直接安装的 `ida-pro-mcp` / `idalib-mcp` 命令行入口
+- IDA 插件加载器与完整工具实现
+- 兼容旧版工具名的兼容层
+- 中文工具总清单
+- 可运行的测试入口
 
-## Prerequisites
+## 主要特性
 
-- [Python](https://www.python.org/downloads/) (**3.11 or higher**)
-  - Use `idapyswitch` to switch to the newest Python version
-- [IDA Pro](https://hex-rays.com/ida-pro) (8.3 or higher, 9 recommended), **IDA Free is not supported**
-- Supported MCP Client (pick one you like)
-  - [Amazon Q Developer CLI](https://aws.amazon.com/q/developer/)
-  - [Augment Code](https://www.augmentcode.com/)
-  - [Claude](https://claude.ai/download)
-  - [Claude Code](https://www.anthropic.com/code)
-  - [Cline](https://cline.bot)
-  - [Codex](https://github.com/openai/codex)
-  - [Copilot CLI](https://docs.github.com/en/copilot)
-  - [Crush](https://github.com/charmbracelet/crush)
-  - [Cursor](https://cursor.com)
-  - [Gemini CLI](https://google-gemini.github.io/gemini-cli/)
-  - [Kilo Code](https://www.kilocode.com/)
-  - [Kiro](https://kiro.dev/)
-  - [LM Studio](https://lmstudio.ai/)
-  - [Opencode](https://opencode.ai/)
-  - [Qodo Gen](https://www.qodo.ai/)
-  - [Qwen Coder](https://qwenlm.github.io/qwen-code-docs/)
-  - [Roo Code](https://roocode.com)
-  - [Trae](https://trae.ai/)
-  - [VS Code](https://code.visualstudio.com/)
-  - [VS Code Insiders](https://code.visualstudio.com/insiders)
-  - [Warp](https://www.warp.dev/)
-  - [Windsurf](https://windsurf.com)
-  - [Zed](https://zed.dev/)
-  - [Other MCP Clients](https://modelcontextprotocol.io/clients#example-clients): Run `ida-pro-mcp --config` to get the JSON config for your client.
+- 一键安装 IDA 插件和 MCP 客户端配置
+- 支持 `stdio`、`streamable-http`、`sse`
+- 支持图形界面的 IDA Pro，也支持 `idalib` 无头模式
+- 当前 live 服务整理出 `147` 个工具
+  - `108` 个基础工具
+  - `39` 个 `dbg` 调试扩展工具
+- 包含函数分析、反编译、交叉引用、结构体、类型、补丁、重命名、调试、恶意样本行为归类等能力
+- 保留旧版客户端常用别名，例如 `idb_meta`、`dbg_list_bps`、`search`、`strings`
 
-## Installation
+## 仓库内容
 
-Install the latest version of the IDA Pro MCP package:
+- `src/ida_pro_mcp/server.py`
+  - 主 MCP server 入口，负责把 MCP 请求转发到 IDA 里的插件 HTTP 服务
+- `src/ida_pro_mcp/idalib_server.py`
+  - `idalib` 无头模式入口
+- `src/ida_pro_mcp/installer.py`
+  - 安装插件、生成 MCP 客户端配置、卸载配置
+- `src/ida_pro_mcp/ida_mcp/`
+  - IDA 内部实际运行的 MCP 插件代码
+- `ida_mcp_tools_zh.md`
+  - 当前工具的中文分类清单
+- `tests/`
+  - 测试样本与相关测试资源
 
-```sh
-pip uninstall ida-pro-mcp
-pip install https://github.com/mrexodia/ida-pro-mcp/archive/refs/heads/main.zip
+## 环境要求
+
+- Python `3.11+`
+- IDA Pro `8.3+`
+  - 推荐 IDA `9.x`
+  - 默认不支持 IDA Free
+- 一个支持 MCP 的客户端
+  - 例如 Codex、Claude Code、Cursor、VS Code、Crush、Augment Code、Qodo Gen 等
+
+如果你只是想看当前环境支持哪些客户端，直接执行：
+
+```bash
+uv run ida-pro-mcp --list-clients
 ```
 
-Configure the MCP servers and install the IDA Plugin:
+## 从 Git Clone 开始安装
 
-```
-ida-pro-mcp --install
-```
+### 方案 A：推荐，使用 `uv`
 
-**Important**: Make sure you completely restart IDA and your MCP client for the installation to take effect. Some clients (like Claude) run in the background and need to be quit from the tray icon.
-
-https://github.com/user-attachments/assets/65ed3373-a187-4dd5-a807-425dca1d8ee9
-
-_Note_: You need to load a binary in IDA before the plugin menu will show up.
-
-## Prompt Engineering
-
-LLMs are prone to hallucinations and you need to be specific with your prompting. For reverse engineering the conversion between integers and bytes are especially problematic. Below is a minimal example prompt, feel free to start a discussion or open an issue if you have good results with a different prompt:
-
-```md
-Your task is to analyze a crackme in IDA Pro. You can use the MCP tools to retrieve information. In general use the following strategy:
-
-- Inspect the decompilation and add comments with your findings
-- Rename variables to more sensible names
-- Change the variable and argument types if necessary (especially pointer and array types)
-- Change function names to be more descriptive
-- If more details are necessary, disassemble the function and add comments with your findings
-- NEVER convert number bases yourself. Use the `int_convert` MCP tool if needed!
-- Do not attempt brute forcing, derive any solutions purely from the disassembly and simple python scripts
-- Create a report.md with your findings and steps taken at the end
-- When you find a solution, prompt to user for feedback with the password you found
+```bash
+git clone https://github.com/mrexodia/ida-pro-mcp.git
+cd ida-pro-mcp
+uv sync
 ```
 
-This prompt was just the first experiment, please share if you found ways to improve the output!
+安装完成后，你可以直接用 `uv run` 调用本仓库里的命令，而不需要先发布到 PyPI。
 
-Another prompt by [@can1357](https://github.com/can1357):
+### 方案 B：可编辑安装，使用 `pip`
 
-```md
-Your task is to create a complete and comprehensive reverse engineering analysis. Reference AGENTS.md to understand the project goals and ensure the analysis serves our purposes.
-
-Use the following systematic methodology:
-
-1. **Decompilation Analysis**
-   - Thoroughly inspect the decompiler output
-   - Add detailed comments documenting your findings
-   - Focus on understanding the actual functionality and purpose of each component (do not rely on old, incorrect comments)
-
-2. **Improve Readability in the Database**
-   - Rename variables to sensible, descriptive names
-   - Correct variable and argument types where necessary (especially pointers and array types)
-   - Update function names to be descriptive of their actual purpose
-
-3. **Deep Dive When Needed**
-   - If more details are necessary, examine the disassembly and add comments with findings
-   - Document any low-level behaviors that aren't clear from the decompilation alone
-   - Use sub-agents to perform detailed analysis
-
-4. **Important Constraints**
-   - NEVER convert number bases yourself - use the int_convert MCP tool if needed
-   - Use MCP tools to retrieve information as necessary
-   - Derive all conclusions from actual analysis, not assumptions
-
-5. **Documentation**
-   - Produce comprehensive RE/*.md files with your findings
-   - Document the steps taken and methodology used
-   - When asked by the user, ensure accuracy over previous analysis file
-   - Organize findings in a way that serves the project goals outlined in AGENTS.md or CLAUDE.md
+```bash
+git clone https://github.com/mrexodia/ida-pro-mcp.git
+cd ida-pro-mcp
+python -m pip install -e .
 ```
 
-Live stream discussing prompting and showing some real-world malware analysis:
+这种方式适合你希望系统里直接有 `ida-pro-mcp` 命令而不是每次写 `uv run`。
 
-[![](https://img.youtube.com/vi/iFxNuk3kxhk/0.jpg)](https://www.youtube.com/watch?v=iFxNuk3kxhk)
+## 安装 IDA 插件和 MCP 客户端配置
 
-## Tips for Enhancing LLM Accuracy
+最简单的方式：
 
-Large Language Models (LLMs) are powerful tools, but they can sometimes struggle with complex mathematical calculations or exhibit "hallucinations" (making up facts). Make sure to tell the LLM to use the `int_convert` MCP tool and you might also need [math-mcp](https://github.com/EthanHenrickson/math-mcp) for certain operations.
-
-Another thing to keep in mind is that LLMs will not perform well on obfuscated code. Before trying to use an LLM to solve the problem, take a look around the binary and spend some time (automatically) removing the following things:
-
-- String encryption
-- Import hashing
-- Control flow flattening
-- Code encryption
-- Anti-decompilation tricks
-
-You should also use a tool like Lumina or FLIRT to try and resolve all the open source library code and the C++ STL, this will further improve the accuracy.
-
-## SSE Transport & Headless MCP
-
-You can run an SSE server to connect to the user interface like this:
-
-```sh
-uv run ida-pro-mcp --transport http://127.0.0.1:8744/sse
-```
-
-After installing [`idalib`](https://docs.hex-rays.com/user-guide/idalib) you can also run a headless SSE server:
-
-```sh
-uv run idalib-mcp --host 127.0.0.1 --port 8745 path/to/executable
-```
-
-_Note_: The `idalib` feature was contributed by [Willi Ballenthin](https://github.com/williballenthin).
-
-## Headless idalib Session Model
-
-Use `--isolated-contexts` to enable strict per-transport isolation:
-
-```sh
-uv run idalib-mcp --isolated-contexts --host 127.0.0.1 --port 8745 path/to/executable
-```
-
-### Why use `--isolated-contexts`?
-
-Use it when multiple agents connect to the same `idalib-mcp` server and you want deterministic context isolation:
-
-- Prevent one agent from changing another agent's active session accidentally.
-- Run concurrent analyses safely (for example agent A on binary X and agent B on binary Y).
-- Still allow intentional collaboration by binding multiple agents to the same open session ID.
-- Improve reproducibility because each agent's context binding is explicit.
-
-When `--isolated-contexts` is enabled:
-
-- Each transport context has its own binding (`Mcp-Session-Id` for `/mcp`, `session` for `/sse`, `stdio:default` for stdio).
-- Unbound contexts fail fast for IDB-dependent tools/resources.
-- `idalib_switch(session_id)` and `idalib_open(...)` bind the caller context only.
-
-### Streamable HTTP behavior
-
-With `--isolated-contexts`, strict Streamable HTTP session semantics are enabled, including `Mcp-Session-Id` validation.
-
-### Context tools
-
-- `idalib_open(input_path, ...)`: Open binary and bind it to the active context policy.
-- `idalib_switch(session_id)`: Rebind the active context policy to an existing session.
-- `idalib_current()`: Return the session bound to the active context policy.
-- `idalib_unbind()`: Remove the active context binding.
-- `idalib_list()`: Includes `is_active`, `is_current_context`, and `bound_contexts`.
-
-
-## MCP Resources
-
-**Resources** represent browsable state (read-only data) following MCP's philosophy.
-
-**Core IDB State:**
-- `ida://idb/metadata` - IDB file info (path, arch, base, size, hashes)
-- `ida://idb/segments` - Memory segments with permissions
-- `ida://idb/entrypoints` - Entry points (main, TLS callbacks, etc.)
-
-**UI State:**
-- `ida://cursor` - Current cursor position and function
-- `ida://selection` - Current selection range
-
-**Type Information:**
-- `ida://types` - All local types
-- `ida://structs` - All structures/unions
-- `ida://struct/{name}` - Structure definition with fields
-
-**Lookups:**
-- `ida://import/{name}` - Import details by name
-- `ida://export/{name}` - Export details by name
-- `ida://xrefs/from/{addr}` - Cross-references from address
-
-## Core Functions
-
-- `lookup_funcs(queries)`: Get function(s) by address or name (auto-detects, accepts list or comma-separated string).
-- `int_convert(inputs)`: Convert numbers to different formats (decimal, hex, bytes, ASCII, binary).
-- `list_funcs(queries)`: List functions (paginated, filtered).
-- `list_globals(queries)`: List global variables (paginated, filtered).
-- `imports(offset, count)`: List all imported symbols with module names (paginated).
-- `decompile(addr)`: Decompile function at the given address.
-- `disasm(addr)`: Disassemble function with full details (arguments, stack frame, etc).
-- `xrefs_to(addrs)`: Get all cross-references to address(es).
-- `xrefs_to_field(queries)`: Get cross-references to specific struct field(s).
-- `callees(addrs)`: Get functions called by function(s) at address(es).
-
-## Modification Operations
-
-- `set_comments(items)`: Set comments at address(es) in both disassembly and decompiler views.
-- `patch_asm(items)`: Patch assembly instructions at address(es).
-- `declare_type(decls)`: Declare C type(s) in the local type library.
-- `define_func(items)`: Define function(s) at address(es). Optionally specify `end` for explicit bounds.
-- `define_code(items)`: Convert bytes to code instruction(s) at address(es).
-- `undefine(items)`: Undefine item(s) at address(es), converting back to raw bytes. Optionally specify `end` or `size`.
-
-## Memory Reading Operations
-
-- `get_bytes(addrs)`: Read raw bytes at address(es).
-- `get_int(queries)`: Read integer values using ty (i8/u64/i16le/i16be/etc).
-- `get_string(addrs)`: Read null-terminated string(s).
-- `get_global_value(queries)`: Read global variable value(s) by address or name (auto-detects, compile-time values).
-
-## Stack Frame Operations
-
-- `stack_frame(addrs)`: Get stack frame variables for function(s).
-- `declare_stack(items)`: Create stack variable(s) at specified offset(s).
-- `delete_stack(items)`: Delete stack variable(s) by name.
-
-## Structure Operations
-
-- `read_struct(queries)`: Read structure field values at specific address(es).
-- `search_structs(filter)`: Search structures by name pattern.
-
-## Debugger Operations (Extension)
-
-Debugger tools are hidden by default. Enable with `?ext=dbg` query parameter:
-
-```
-http://127.0.0.1:13337/mcp?ext=dbg
-```
-
-**Control:**
-- `dbg_start()`: Start debugger process.
-- `dbg_exit()`: Exit debugger process.
-- `dbg_continue()`: Continue execution.
-- `dbg_run_to(addr)`: Run to address.
-- `dbg_step_into()`: Step into instruction.
-- `dbg_step_over()`: Step over instruction.
-
-**Breakpoints:**
-- `dbg_bps()`: List all breakpoints.
-- `dbg_add_bp(addrs)`: Add breakpoint(s).
-- `dbg_delete_bp(addrs)`: Delete breakpoint(s).
-- `dbg_toggle_bp(items)`: Enable/disable breakpoint(s).
-
-**Registers:**
-- `dbg_regs()`: All registers, current thread.
-- `dbg_regs_all()`: All registers, all threads.
-- `dbg_regs_remote(tids)`: All registers, specific thread(s).
-- `dbg_gpregs()`: GP registers, current thread.
-- `dbg_gpregs_remote(tids)`: GP registers, specific thread(s).
-- `dbg_regs_named(names)`: Named registers, current thread.
-- `dbg_regs_named_remote(tid, names)`: Named registers, specific thread.
-
-**Stack & Memory:**
-- `dbg_stacktrace()`: Call stack with module/symbol info.
-- `dbg_read(regions)`: Read memory from debugged process.
-- `dbg_write(regions)`: Write memory to debugged process.
-
-## Advanced Analysis Operations
-
-- `py_eval(code)`: Execute arbitrary Python code in IDA context (returns dict with result/stdout/stderr, supports Jupyter-style evaluation).
-- `analyze_funcs(addrs)`: Comprehensive function analysis (decompilation, assembly, xrefs, callees, callers, strings, constants, basic blocks).
-
-## Pattern Matching & Search
-
-- `find_regex(queries)`: Search strings with case-insensitive regex (paginated).
-- `find_bytes(patterns, limit=1000, offset=0)`: Find byte pattern(s) in binary (e.g., "48 8B ?? ??"). Max limit: 10000.
-- `find_insns(sequences, limit=1000, offset=0)`: Find instruction sequence(s) in code. Max limit: 10000.
-- `find(type, targets, limit=1000, offset=0)`: Advanced search (immediate values, strings, data/code references). Max limit: 10000.
-
-## Control Flow Analysis
-
-- `basic_blocks(addrs)`: Get basic blocks with successors and predecessors.
-
-## Type Operations
-
-- `set_type(edits)`: Apply type(s) to functions, globals, locals, or stack variables.
-- `infer_types(addrs)`: Infer types at address(es) using Hex-Rays or heuristics.
-
-## Export Operations
-
-- `export_funcs(addrs, format)`: Export function(s) in specified format (json, c_header, or prototypes).
-
-## Graph Operations
-
-- `callgraph(roots, max_depth)`: Build call graph from root function(s) with configurable depth.
-
-## Batch Operations
-
-- `rename(batch)`: Unified batch rename operation for functions, globals, locals, and stack variables (accepts dict with optional `func`, `data`, `local`, `stack` keys).
-- `patch(patches)`: Patch multiple byte sequences at once.
-- `put_int(items)`: Write integer values using ty (i8/u64/i16le/i16be/etc).
-
-**Key Features:**
-
-- **Type-safe API**: All functions use strongly-typed parameters with TypedDict schemas for better IDE support and LLM structured outputs
-- **Batch-first design**: Most operations accept both single items and lists
-- **Consistent error handling**: All batch operations return `[{..., error: null|string}, ...]`
-- **Cursor-based pagination**: Search functions return `cursor: {next: offset}` or `{done: true}` (default limit: 1000, enforced max: 10000 to prevent token overflow)
-- **Performance**: Strings are cached with MD5-based invalidation to avoid repeated `build_strlist` calls in large projects
-
-## Comparison with other MCP servers
-
-There are a few IDA Pro MCP servers floating around, but I created my own for a few reasons:
-
-1. Installation should be fully automated.
-2. The architecture of other plugins make it difficult to add new functionality quickly (too much boilerplate of unnecessary dependencies).
-3. Learning new technologies is fun!
-
-If you want to check them out, here is a list (in the order I discovered them):
-
-- https://github.com/taida957789/ida-mcp-server-plugin (SSE protocol only, requires installing dependencies in IDAPython).
-- https://github.com/fdrechsler/mcp-server-idapro (MCP Server in TypeScript, excessive boilerplate required to add new functionality).
-- https://github.com/MxIris-Reverse-Engineering/ida-mcp-server (custom socket protocol, boilerplate).
-
-Feel free to open a PR to add your IDA Pro MCP server here.
-
-## Development
-
-Adding new features is a super easy and streamlined process. All you have to do is add a new `@tool` function to the modular API files in `src/ida_pro_mcp/ida_mcp/api_*.py` and your function will be available in the MCP server without any additional boilerplate! Below is a video where I add the `get_metadata` function in less than 2 minutes (including testing):
-
-https://github.com/user-attachments/assets/951de823-88ea-4235-adcb-9257e316ae64
-
-To test the MCP server itself:
-
-```sh
-npx -y @modelcontextprotocol/inspector
-```
-
-This will open a web interface at http://localhost:5173 and allow you to interact with the MCP tools for testing.
-
-For testing I create a symbolic link to the IDA plugin and then POST a JSON-RPC request directly to `http://localhost:13337/mcp`. After [enabling symbolic links](https://learn.microsoft.com/en-us/windows/apps/get-started/enable-your-device-for-development) you can run the following command:
-
-```sh
+```bash
 uv run ida-pro-mcp --install
 ```
 
-Generate the changelog of direct commits to `main`:
+这会：
 
-```sh
-git log --first-parent --no-merges 1.2.0..main "--pretty=- %s"
+- 安装 IDA 插件加载器
+- 安装插件包
+- 交互式选择要写入配置的 MCP 客户端
+
+你也可以直接指定客户端：
+
+```bash
+uv run ida-pro-mcp --install codex
+uv run ida-pro-mcp --install claude-code,cursor
 ```
+
+如果要写项目级配置：
+
+```bash
+uv run ida-pro-mcp --install vscode --scope project
+```
+
+如果你希望客户端通过 HTTP 连接：
+
+```bash
+uv run ida-pro-mcp --install codex --transport streamable-http
+```
+
+如果客户端不在内置支持列表里，可以打印通用 MCP 配置：
+
+```bash
+uv run ida-pro-mcp --config
+```
+
+## 安装完成后怎么启动
+
+1. 完全重启 IDA Pro
+2. 完全重启你的 MCP 客户端
+3. 在 IDA 中打开一个二进制文件
+4. 通过菜单 `Edit -> Plugins -> MCP` 启动插件
+   - Windows / Linux 默认快捷键：`Ctrl+Alt+M`
+   - macOS 默认快捷键：`Ctrl+Option+M`
+
+注意：
+
+- 必须先在 IDA 中打开样本，插件菜单才会显示
+- 如果你刚安装完配置但客户端没有生效，最常见原因是客户端进程还在后台驻留，没有真正退出
+
+## 常用运行方式
+
+### 1. 标准本地 MCP 模式
+
+这是最常见的模式。MCP 客户端通过 `ida-pro-mcp` 进程与 IDA 插件通信。
+
+```bash
+uv run ida-pro-mcp
+```
+
+默认使用 `stdio`。
+
+### 2. Streamable HTTP
+
+```bash
+uv run ida-pro-mcp --transport http://127.0.0.1:8744/mcp
+```
+
+### 3. SSE
+
+```bash
+uv run ida-pro-mcp --transport http://127.0.0.1:8744/sse
+```
+
+### 4. 无头 `idalib` 模式
+
+```bash
+uv run idalib-mcp --host 127.0.0.1 --port 8745 path/to/executable
+```
+
+如果多代理同时连接同一个无头服务，建议开启隔离上下文：
+
+```bash
+uv run idalib-mcp --isolated-contexts --host 127.0.0.1 --port 8745 path/to/executable
+```
+
+## 工具清单
+
+完整中文工具清单见：
+
+- [ida_mcp_tools_zh.md](./ida_mcp_tools_zh.md)
+
+这份清单已经按用途分类，覆盖当前 `147` 个 live 工具，包含：
+
+- 服务与总览
+- 基础枚举与定位
+- 数据读取与转换
+- 函数分析与控制流
+- 搜索与交叉引用
+- 类型、结构与栈
+- 修改、注释与补丁
+- 调试与动态观察
+- 混淆、恶意样本与审计
+- Python 脚本能力
+- 兼容旧版调用名
+
+## MCP 资源
+
+除了工具，插件还提供只读资源，常用的有：
+
+- `ida://idb/metadata`
+  - 当前 IDB 元数据
+- `ida://idb/segments`
+  - 段信息
+- `ida://idb/entrypoints`
+  - 入口点
+- `ida://cursor`
+  - 当前光标位置和所在函数
+- `ida://selection`
+  - 当前选择范围
+- `ida://types`
+  - 本地类型
+- `ida://structs`
+  - 结构体与联合体
+- `ida://struct/{name}`
+  - 指定结构体详情
+
+## 调试扩展说明
+
+调试相关工具属于 `dbg` 扩展。
+
+如果你直接通过 HTTP 访问插件端点，需要使用：
+
+```text
+http://127.0.0.1:13337/mcp?ext=dbg
+```
+
+未启动调试器时，这些工具通常会返回：
+
+```text
+Debugger not running
+```
+
+## 开发与测试
+
+### 新增工具
+
+这个项目的实现方式比较直接。一般只需要：
+
+1. 在 `src/ida_pro_mcp/ida_mcp/api_*.py` 中新增一个 `@tool`
+2. 确保 `src/ida_pro_mcp/ida_mcp/__init__.py` 导入了对应模块
+3. 根据需要补充测试
+
+不需要再额外写一层复杂样板代码。
+
+### 运行 Inspector
+
+```bash
+npx -y @modelcontextprotocol/inspector
+```
+
+### 运行测试
+
+```bash
+uv run ida-mcp-test tests/crackme03.elf
+uv run ida-mcp-test tests/crackme03.elf --category api_core
+uv run ida-mcp-test tests/crackme03.elf --pattern "*meta*"
+```
+
+如果你只想做静态检查，至少可以先跑：
+
+```bash
+python -m compileall src/ida_pro_mcp/ida_mcp
+```
+
+## 逆向提示
+
+LLM 做逆向时最容易出错的地方通常不是“看不懂函数”，而是：
+
+- 自己脑补控制流
+- 自己做进制转换
+- 对混淆代码做错误归因
+
+实用建议：
+
+- 让模型优先调用 `int_convert`
+- 让模型先改名、补类型、写注释，再谈结论
+- 对明显混淆代码先做去混淆，再让 LLM 深入分析
+- 多利用 `survey_binary`、`analyze_function`、`find_paths`、`xrefs_to` 这类结构化工具，而不是让模型纯靠文本猜
+
+## 与其他 IDA MCP 项目的关系
+
+这个仓库不是市面上唯一的 IDA MCP 实现，但它的目标比较明确：
+
+- 安装尽量自动化
+- 新增工具尽量低样板
+- 更适合持续扩展逆向分析、调试、批量重命名和恶意样本场景
+
+如果你想比较其他实现，可以从这些项目开始：
+
+- <https://github.com/taida957789/ida-mcp-server-plugin>
+- <https://github.com/fdrechsler/mcp-server-idapro>
+- <https://github.com/MxIris-Reverse-Engineering/ida-mcp-server>
+
+## 发布
+
+仓库里有一个简单发布脚本：
+
+```bash
+./uv-package.sh
+```
+
+它会执行：
+
+- 构建包
+- 发布
+
+如果你只是开发或自用，通常不需要跑这个脚本。

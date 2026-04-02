@@ -16,6 +16,28 @@ import sys
 import argparse
 from pathlib import Path
 
+
+def _resolve_idadir() -> str | None:
+    env_value = os.environ.get("IDADIR", "").strip()
+    if env_value and (Path(env_value) / "idalib.dll").exists():
+        return env_value
+
+    here = Path(__file__).resolve()
+    candidates: list[Path] = []
+    for path in (here.parent, *here.parents, Path.cwd(), Path.cwd().parent):
+        if path not in candidates:
+            candidates.append(path)
+
+    for path in candidates:
+        if (path / "idalib.dll").exists():
+            return str(path)
+    return None
+
+
+_IDADIR = _resolve_idadir()
+if _IDADIR:
+    os.environ["IDADIR"] = _IDADIR
+
 # idapro must go first to initialize idalib
 import idapro
 import ida_auto

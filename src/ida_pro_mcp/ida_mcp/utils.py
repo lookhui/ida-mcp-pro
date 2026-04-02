@@ -155,6 +155,15 @@ class RenameBatch(TypedDict, total=False):
     ]
 
 
+class PathQuery(TypedDict, total=False):
+    """CFG path-finding query"""
+
+    source: Annotated[str, "Source address or symbol name"]
+    target: Annotated[str, "Target address or symbol name"]
+    max_paths: Annotated[int, "Maximum paths to return (default: 10, max: 100)"]
+    max_depth: Annotated[int, "Maximum blocks per path (default: 20, max: 200)"]
+
+
 class StructFieldQuery(TypedDict):
     """Struct field query for xrefs"""
 
@@ -619,6 +628,19 @@ def normalize_list_input(value: list | str) -> list:
     if isinstance(value, list):
         return value
     if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return parsed
+            if isinstance(parsed, dict):
+                return [parsed]
+        except (json.JSONDecodeError, ValueError, TypeError):
+            pass
+
         return [item.strip() for item in value.split(",") if item.strip()]
     return [value]
 
@@ -649,22 +671,33 @@ def normalize_dict_list(
         # Check if list[str] or list[dict]
         if all(isinstance(item, dict) for item in value):
             return value
-        elif all(isinstance(item, str) for item in value):
-            # list[str] → map with parser
+        elif all(not isinstance(item, dict) for item in value):
+            # list[str|int|...] → map with parser
             if string_parser:
-                return [string_parser(s.strip()) for s in value if s.strip()]
+                results = []
+                for item in value:
+                    text = str(item).strip()
+                    if text:
+                        results.append(string_parser(text))
+                return results or [{}]
             return [{}]
         else:
-            # Mixed types - filter dicts only
-            return [item for item in value if isinstance(item, dict)] or [{}]
+            # Mixed types - keep dicts and best-effort parse the rest.
+            results = [item for item in value if isinstance(item, dict)]
+            if string_parser:
+                for item in value:
+                    if isinstance(item, dict):
+                        continue
+                    text = str(item).strip()
+                    if text:
+                        results.append(string_parser(text))
+            return results or [{}]
     elif isinstance(value, str):
         # Try JSON parse first
         try:
             parsed = json.loads(value)
-            if isinstance(parsed, dict):
-                return [parsed]
-            elif isinstance(parsed, list):
-                return parsed
+            if isinstance(parsed, (dict, list)):
+                return normalize_dict_list(parsed, string_parser)
         except (json.JSONDecodeError, ValueError):
             pass
 
@@ -679,6 +712,39 @@ def normalize_dict_list(
     else:
         # Any other type → empty dict
         return [{}]
+
+
+def coalesce_mapping_value(mapping: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    """Return the first non-empty mapping value for the provided keys."""
+    for key in keys:
+        if key not in mapping:
+            continue
+        value = mapping[key]
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        if isinstance(value, (list, tuple, set, dict)) and not value:
+            continue
+        return value
+    return default
+
+
+def coerce_bool(value: Any, default: bool = False) -> bool:
+    """Best-effort boolean coercion for common AI-produced strings."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"1", "true", "yes", "y", "on", "enable", "enabled"}:
+            return True
+        if text in {"0", "false", "no", "n", "off", "disable", "disabled"}:
+            return False
+    return default
 
 
 def looks_like_address(s: str) -> bool:
@@ -712,7 +778,7 @@ def get_function(addr, *, raise_error=True):
             raise IDAError(f"No function found at address {hex(addr)}")
         return None
 
-    name = compat.get_func_name(fn)
+    name = compat.get_func_name(fn) or f"sub_{fn.start_ea:x}"
 
     return Function(addr=hex(fn.start_ea), name=name, size=hex(fn.end_ea - fn.start_ea))
 

@@ -12,9 +12,12 @@ import ida_ua
 from .rpc import tool
 from .sync import idasync, IDAError
 from .utils import (
+    coalesce_mapping_value,
+    coerce_bool,
     parse_address,
     decompile_checked,
     refresh_decompiler_ctext,
+    normalize_dict_list,
     CommentOp,
     CommentAppendOp,
     AsmPatchOp,
@@ -33,20 +36,88 @@ from .utils import (
 # ============================================================================
 
 
+def _resolve_ea(value) -> int:
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError("Address is required")
+    try:
+        return parse_address(text)
+    except Exception:
+        ea = idaapi.get_name_ea(idaapi.BADADDR, text)
+        if ea == idaapi.BADADDR:
+            raise
+        return ea
+
+
+def _resolve_function_ea(value) -> int:
+    ea = _resolve_ea(value)
+    func = idaapi.get_func(ea)
+    if not func:
+        raise ValueError(f"No function found for {value}")
+    return func.start_ea
+
+
+def _normalize_comment_item(item: dict) -> dict:
+    normalized = dict(item)
+    normalized["addr"] = coalesce_mapping_value(
+        normalized, "addr", "address", "target", "ea", "location"
+    )
+    normalized["comment"] = coalesce_mapping_value(
+        normalized, "comment", "text", "value", "cmt", "message", default=""
+    )
+    return normalized
+
+
+def _normalize_append_comment_item(item: dict) -> dict:
+    normalized = _normalize_comment_item(item)
+    normalized["scope"] = coalesce_mapping_value(normalized, "scope", "kind", default="auto")
+    normalized["dedupe"] = coerce_bool(
+        coalesce_mapping_value(normalized, "dedupe", "skip_duplicates", "dedup", default=True),
+        default=True,
+    )
+    return normalized
+
+
+def _normalize_patch_asm_item(item: dict) -> dict:
+    normalized = dict(item)
+    normalized["addr"] = coalesce_mapping_value(
+        normalized, "addr", "address", "target", "ea"
+    )
+    asm_value = coalesce_mapping_value(
+        normalized, "asm", "instruction", "instructions", "code", "text", default=""
+    )
+    if isinstance(asm_value, list):
+        asm_value = "; ".join(str(part).strip() for part in asm_value if str(part).strip())
+    normalized["asm"] = str(asm_value).strip()
+    return normalized
+
+
+def _normalize_define_item(item: dict) -> dict:
+    normalized = dict(item)
+    normalized["addr"] = coalesce_mapping_value(
+        normalized, "addr", "address", "target", "start", "start_addr"
+    )
+    normalized["end"] = coalesce_mapping_value(
+        normalized, "end", "end_addr", "stop", "stop_addr"
+    )
+    normalized["size"] = coalesce_mapping_value(normalized, "size", "length")
+    return normalized
+
+
 @tool
 @idasync
 def set_comments(items: list[CommentOp] | CommentOp):
     """Set comments at addresses (both disassembly and decompiler views)"""
-    if isinstance(items, dict):
-        items = [items]
+    items = normalize_dict_list(items)
 
     results = []
     for item in items:
+        item = _normalize_comment_item(item)
         addr_str = item.get("addr", "")
-        comment = item.get("comment", "")
+        comment = str(item.get("comment", ""))
 
         try:
-            ea = parse_address(addr_str)
+            ea = _resolve_ea(addr_str)
 
             if not idaapi.set_cmt(ea, comment, False):
                 results.append(
@@ -119,18 +190,18 @@ def set_comments(items: list[CommentOp] | CommentOp):
 @idasync
 def append_comments(items: list[CommentAppendOp] | CommentAppendOp):
     """Append comments at addresses, deduping exact text by default."""
-    if isinstance(items, dict):
-        items = [items]
+    items = normalize_dict_list(items)
 
     results = []
     for item in items:
+        item = _normalize_append_comment_item(item)
         addr_str = item.get("addr", "")
-        comment = item.get("comment", "")
+        comment = str(item.get("comment", ""))
         scope = str(item.get("scope", "auto") or "auto").lower()
-        dedupe = bool(item.get("dedupe", True))
+        dedupe = coerce_bool(item.get("dedupe", True), default=True)
 
         try:
-            ea = parse_address(addr_str)
+            ea = _resolve_ea(addr_str)
             if scope not in {"auto", "func", "line"}:
                 results.append({"addr": addr_str, "error": f"Unsupported scope: {scope}"})
                 continue
@@ -189,16 +260,16 @@ def _append_comment_text(current: str, new_text: str, *, dedupe: bool) -> tuple[
 @idasync
 def patch_asm(items: list[AsmPatchOp] | AsmPatchOp) -> list[dict]:
     """Patch assembly instructions at addresses"""
-    if isinstance(items, dict):
-        items = [items]
+    items = normalize_dict_list(items)
 
     results = []
     for item in items:
+        item = _normalize_patch_asm_item(item)
         addr_str = item.get("addr", "")
         instructions = item.get("asm", "")
 
         try:
-            ea = parse_address(addr_str)
+            ea = _resolve_ea(addr_str)
             assembles = instructions.split(";")
             for assemble in assembles:
                 assemble = assemble.strip()
@@ -319,8 +390,21 @@ def rename(batch: RenameBatch | dict) -> dict:
         halted = False
         for item in items:
             try:
-                addr_text = item.get("addr") or item.get("func_addr") or item.get("func")
-                new_name = item.get("name") or item.get("new") or item.get("new_name")
+                addr_text = (
+                    item.get("addr")
+                    or item.get("address")
+                    or item.get("func_addr")
+                    or item.get("func")
+                    or item.get("target")
+                    or item.get("old")
+                    or item.get("old_name")
+                )
+                new_name = (
+                    item.get("name")
+                    or item.get("new")
+                    or item.get("new_name")
+                    or item.get("rename_to")
+                )
                 if not addr_text or not new_name:
                     result = {
                         "addr": addr_text,
@@ -334,9 +418,9 @@ def rename(batch: RenameBatch | dict) -> dict:
                         break
                     continue
 
-                ea = parse_address(addr_text)
-                func = idaapi.get_func(ea)
-                if not func:
+                try:
+                    func_start = _resolve_function_ea(addr_text)
+                except Exception:
                     result = {
                         "addr": addr_text,
                         "name": new_name,
@@ -349,15 +433,15 @@ def rename(batch: RenameBatch | dict) -> dict:
                         break
                     continue
 
-                old_name = idaapi.get_name(func.start_ea) or None
-                had_user_name = _has_user_name(func.start_ea)
-                success, error = _set_name_checked(func.start_ea, str(new_name))
+                old_name = idaapi.get_name(func_start) or None
+                had_user_name = _has_user_name(func_start)
+                success, error = _set_name_checked(func_start, str(new_name))
 
                 placed, place_error = None, None
                 if success and not had_user_name:
-                    placed, place_error = _place_func_in_vibe_dir(func.start_ea)
+                    placed, place_error = _place_func_in_vibe_dir(func_start)
                 if success and not dry_run:
-                    refresh_decompiler_ctext(func.start_ea)
+                    refresh_decompiler_ctext(func_start)
 
                 result = {
                     "addr": addr_text,
@@ -455,9 +539,15 @@ def rename(batch: RenameBatch | dict) -> dict:
         halted = False
         for item in items:
             try:
-                func_addr = item.get("func_addr") or item.get("func")
-                old_name = item.get("old") or item.get("name")
-                new_name = item.get("new") or item.get("new_name")
+                func_addr = (
+                    item.get("func_addr")
+                    or item.get("function_addr")
+                    or item.get("func")
+                    or item.get("function")
+                    or item.get("target")
+                )
+                old_name = item.get("old") or item.get("name") or item.get("old_name")
+                new_name = item.get("new") or item.get("new_name") or item.get("rename_to")
                 if not func_addr or not old_name or not new_name:
                     result = {
                         "func_addr": func_addr,
@@ -472,8 +562,10 @@ def rename(batch: RenameBatch | dict) -> dict:
                         break
                     continue
 
-                func = idaapi.get_func(parse_address(func_addr))
-                if not func:
+                try:
+                    func_start = _resolve_function_ea(func_addr)
+                    func = idaapi.get_func(func_start)
+                except Exception:
                     result = {
                         "func_addr": func_addr,
                         "old": old_name,
@@ -520,9 +612,15 @@ def rename(batch: RenameBatch | dict) -> dict:
         halted = False
         for item in items:
             try:
-                func_addr = item.get("func_addr") or item.get("func")
-                old_name = item.get("old") or item.get("name")
-                new_name = item.get("new") or item.get("new_name")
+                func_addr = (
+                    item.get("func_addr")
+                    or item.get("function_addr")
+                    or item.get("func")
+                    or item.get("function")
+                    or item.get("target")
+                )
+                old_name = item.get("old") or item.get("name") or item.get("old_name")
+                new_name = item.get("new") or item.get("new_name") or item.get("rename_to")
                 if not func_addr or not old_name or not new_name:
                     result = {
                         "func_addr": func_addr,
@@ -537,8 +635,10 @@ def rename(batch: RenameBatch | dict) -> dict:
                         break
                     continue
 
-                func = idaapi.get_func(parse_address(func_addr))
-                if not func:
+                try:
+                    func_start = _resolve_function_ea(func_addr)
+                    func = idaapi.get_func(func_start)
+                except Exception:
                     result = {
                         "func_addr": func_addr,
                         "old": old_name,
@@ -644,12 +744,26 @@ def rename(batch: RenameBatch | dict) -> dict:
     data_items.extend(_normalize_items(batch.get("data")))
     data_items.extend(_normalize_items(batch.get("global")))
     data_items.extend(_normalize_items(batch.get("globals")))
+    data_items.extend(_normalize_items(batch.get("symbols")))
+
+    func_items = []
+    func_items.extend(_normalize_items(batch.get("func")))
+    func_items.extend(_normalize_items(batch.get("function")))
+    func_items.extend(_normalize_items(batch.get("functions")))
+
+    local_items = []
+    local_items.extend(_normalize_items(batch.get("local")))
+    local_items.extend(_normalize_items(batch.get("locals")))
+
+    stack_items = []
+    stack_items.extend(_normalize_items(batch.get("stack")))
+    stack_items.extend(_normalize_items(batch.get("stacks")))
 
     requested = {
-        "func": "func" in batch,
+        "func": any(key in batch for key in ("func", "function", "functions")),
         "data": any(key in batch for key in ("data", "global", "globals")),
-        "local": "local" in batch,
-        "stack": "stack" in batch,
+        "local": any(key in batch for key in ("local", "locals")),
+        "stack": any(key in batch for key in ("stack", "stacks")),
         "global_alias": any(key in batch for key in ("global", "globals")),
     }
 
@@ -658,7 +772,7 @@ def rename(batch: RenameBatch | dict) -> dict:
     stopped_at = None
 
     if requested["func"]:
-        result["func"], halted = _rename_funcs(_normalize_items(batch.get("func")))
+        result["func"], halted = _rename_funcs(func_items)
         if halted:
             stopped = True
             stopped_at = "func"
@@ -672,13 +786,13 @@ def rename(batch: RenameBatch | dict) -> dict:
             stopped_at = "data"
 
     if requested["local"] and not stopped:
-        result["local"], halted = _rename_locals(_normalize_items(batch.get("local")))
+        result["local"], halted = _rename_locals(local_items)
         if halted:
             stopped = True
             stopped_at = "local"
 
     if requested["stack"] and not stopped:
-        result["stack"], halted = _rename_stack(_normalize_items(batch.get("stack")))
+        result["stack"], halted = _rename_stack(stack_items)
         if halted:
             stopped = True
             stopped_at = "stack"
@@ -711,17 +825,17 @@ def rename(batch: RenameBatch | dict) -> dict:
 @idasync
 def define_func(items: list[DefineOp] | DefineOp) -> list[dict]:
     """Define functions; IDA infers bounds unless end is provided."""
-    if isinstance(items, dict):
-        items = [items]
+    items = normalize_dict_list(items)
 
     results = []
     for item in items:
+        item = _normalize_define_item(item)
         addr_str = item.get("addr", "")
         end_str = item.get("end", "")
 
         try:
-            start_ea = parse_address(addr_str)
-            end_ea = parse_address(end_str) if end_str else idaapi.BADADDR
+            start_ea = _resolve_ea(addr_str)
+            end_ea = _resolve_ea(end_str) if end_str else idaapi.BADADDR
 
             # Check if already a function
             existing = idaapi.get_func(start_ea)
@@ -764,15 +878,15 @@ def define_func(items: list[DefineOp] | DefineOp) -> list[dict]:
 @idasync
 def define_code(items: list[DefineOp] | DefineOp) -> list[dict]:
     """Convert bytes to code instruction(s) at address(es)."""
-    if isinstance(items, dict):
-        items = [items]
+    items = normalize_dict_list(items)
 
     results = []
     for item in items:
+        item = _normalize_define_item(item)
         addr_str = item.get("addr", "")
 
         try:
-            ea = parse_address(addr_str)
+            ea = _resolve_ea(addr_str)
             length = ida_ua.create_insn(ea)
             if length > 0:
                 results.append(
@@ -796,21 +910,21 @@ def define_code(items: list[DefineOp] | DefineOp) -> list[dict]:
 @idasync
 def undefine(items: list[UndefineOp] | UndefineOp) -> list[dict]:
     """Undefine item(s) at address(es), converting back to raw bytes."""
-    if isinstance(items, dict):
-        items = [items]
+    items = normalize_dict_list(items)
 
     results = []
     for item in items:
+        item = _normalize_define_item(item)
         addr_str = item.get("addr", "")
         end_str = item.get("end", "")
         size = item.get("size", 0)
 
         try:
-            start_ea = parse_address(addr_str)
+            start_ea = _resolve_ea(addr_str)
 
             # Determine size from end address or explicit size
             if end_str:
-                end_ea = parse_address(end_str)
+                end_ea = _resolve_ea(end_str)
                 nbytes = end_ea - start_ea
             elif size:
                 nbytes = size

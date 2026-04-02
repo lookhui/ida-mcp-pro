@@ -27,6 +27,7 @@ from .utils import (
     NumberConversion,
     Page,
     ImportQuery,
+    coalesce_mapping_value,
     get_function,
     normalize_dict_list,
     normalize_list_input,
@@ -138,6 +139,91 @@ def _primary_text_key(kind: str) -> str:
     if kind == "strings":
         return "text"
     return "name"
+
+
+def _normalize_entity_kind(kind: object) -> str:
+    raw = str(kind or "functions").strip().lower()
+    aliases = {
+        "function": "functions",
+        "func": "functions",
+        "functions": "functions",
+        "global": "globals",
+        "data": "globals",
+        "globals": "globals",
+        "import": "imports",
+        "imports": "imports",
+        "string": "strings",
+        "strings": "strings",
+        "name": "names",
+        "names": "names",
+    }
+    return aliases.get(raw, raw)
+
+
+def _normalize_entity_query_item(query: dict) -> dict:
+    normalized = dict(query)
+    normalized["kind"] = _normalize_entity_kind(
+        coalesce_mapping_value(normalized, "kind", "entity", "type", default="functions")
+    )
+
+    raw_filter = coalesce_mapping_value(normalized, "filter", "pattern", "query")
+    filter_obj = raw_filter if isinstance(raw_filter, dict) else {}
+    if isinstance(raw_filter, dict):
+        raw_filter = None
+    normalized["filter"] = coalesce_mapping_value(
+        {
+            **normalized,
+            "filter": raw_filter,
+        },
+        "filter",
+        "name_contains",
+        "text_contains",
+        "contains",
+        "pattern",
+        "query",
+        default=coalesce_mapping_value(
+            filter_obj,
+            "name_contains",
+            "text_contains",
+            "contains",
+            "pattern",
+            "query",
+        ),
+    )
+    normalized["regex"] = coalesce_mapping_value(
+        normalized,
+        "regex",
+        default=coalesce_mapping_value(filter_obj, "regex"),
+    )
+    normalized["segment"] = coalesce_mapping_value(
+        normalized,
+        "segment",
+        "segment_contains",
+        default=coalesce_mapping_value(filter_obj, "segment", "segment_contains"),
+    )
+    normalized["module"] = coalesce_mapping_value(
+        normalized,
+        "module",
+        "module_contains",
+        default=coalesce_mapping_value(filter_obj, "module", "module_contains"),
+    )
+    normalized["min_addr"] = coalesce_mapping_value(
+        normalized,
+        "min_addr",
+        "start",
+        "start_addr",
+        default=coalesce_mapping_value(filter_obj, "min_addr", "start", "start_addr"),
+    )
+    normalized["max_addr"] = coalesce_mapping_value(
+        normalized,
+        "max_addr",
+        "end",
+        "end_addr",
+        default=coalesce_mapping_value(filter_obj, "max_addr", "end", "end_addr"),
+    )
+    normalized["count"] = coalesce_mapping_value(normalized, "count", "limit", default=100)
+    normalized["offset"] = coalesce_mapping_value(normalized, "offset", "start_index", default=0)
+    return normalized
 
 
 def _collect_entities(kind: str) -> list[dict]:
@@ -366,11 +452,14 @@ def int_convert(
     ],
 ) -> list[dict]:
     """Convert numbers to different formats"""
-    inputs = normalize_dict_list(inputs, lambda s: {"text": s, "size": 64})
+    inputs = normalize_dict_list(inputs, lambda s: {"text": s})
 
     results = []
     for item in inputs:
-        text = item.get("text", "")
+        item = dict(item)
+        text = str(
+            coalesce_mapping_value(item, "text", "value", "input", "number", "addr", "address", default="")
+        ).strip()
         size = item.get("size")
 
         try:
@@ -597,6 +686,7 @@ def entity_query(
     results: list[dict] = []
 
     for query in queries:
+        query = _normalize_entity_query_item(query)
         kind = str(query.get("kind", "functions") or "functions").lower()
         if kind not in {"functions", "globals", "imports", "strings", "names"}:
             results.append(

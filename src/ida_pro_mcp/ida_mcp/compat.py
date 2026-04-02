@@ -150,11 +150,22 @@ def inf_is_64bit() -> bool:
 # ============================================================================
 
 
-def get_func_name(func: ida_funcs.func_t) -> str | None:
+def get_func_name(func: ida_funcs.func_t) -> str:
     # func_t.get_name() introduced in 8.5
+    name = None
     if IDA_GE_85:
-        return func.get_name()
-    return ida_funcs.get_func_name(func.start_ea)
+        try:
+            name = func.get_name()
+        except Exception:
+            name = None
+
+    if not name:
+        name = ida_funcs.get_func_name(func.start_ea)
+    if not name:
+        name = idaapi.get_name(func.start_ea)
+    if not name:
+        name = f"sub_{func.start_ea:x}"
+    return name
 
 
 def get_func_prototype(func: ida_funcs.func_t) -> ida_typeinf.tinfo_t | None:

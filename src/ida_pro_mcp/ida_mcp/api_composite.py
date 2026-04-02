@@ -410,11 +410,15 @@ def diff_before_after(
             type_str = action_args.get("type")
             if not type_str:
                 return {"error": "action_args must contain 'type'"}
-            tif = ida_typeinf.tinfo_t()
-            til = ida_typeinf.get_idati()
-            parsed = ida_typeinf.parse_decl(tif, til, type_str, ida_typeinf.PT_SIL)
-            if parsed is None:
-                return {"error": f"Failed to parse type: {type_str!r}"}
+            from .api_types import _parse_function_tinfo, _parse_type_tinfo
+
+            try:
+                tif = _parse_function_tinfo(type_str)
+            except Exception:
+                try:
+                    tif = _parse_type_tinfo(type_str)
+                except Exception:
+                    return {"error": f"Failed to parse type: {type_str!r}"}
             ok = ida_typeinf.apply_tinfo(ea, tif, ida_typeinf.TINFO_DEFINITE)
             if not ok:
                 return {"error": f"apply_tinfo failed for {type_str!r}"}

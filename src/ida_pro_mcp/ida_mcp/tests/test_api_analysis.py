@@ -28,6 +28,7 @@ from ..api_analysis import (
     callees,
     find_bytes,
     basic_blocks,
+    find_paths,
     find,
     export_funcs,
     callgraph,
@@ -273,6 +274,16 @@ def test_xref_query():
         assert_has_keys(page["data"][0], "direction", "addr", "from", "to", "type")
 
 
+@test(binary="crackme03.elf")
+def test_xref_query_accepts_target_alias():
+    """xref_query accepts target-style aliases instead of only query."""
+    result = xref_query({"target": CRACKME_CHECK_PW, "direction": "to", "limit": 10})
+    assert_is_list(result, min_length=1)
+    page = result[0]
+    assert page["error"] is None
+    assert any(row["addr"] == CRACKME_CALL_TO_CHECK_PW for row in page["data"])
+
+
 @test()
 def test_insn_query_function_scope():
     """insn_query supports scoped instruction search with pagination"""
@@ -289,12 +300,32 @@ def test_insn_query_function_scope():
         assert_has_keys(page["matches"][0], "addr", "disasm")
 
 
+@test(binary="crackme03.elf")
+def test_insn_query_function_name_scope():
+    """insn_query accepts a function name as scope, not only a numeric address."""
+    result = insn_query({"func": "main", "count": 8, "include_disasm": True})
+    assert_is_list(result, min_length=1)
+    page = result[0]
+    assert page.get("error") is None
+    assert page["ranges"][0]["start"] == CRACKME_MAIN
+
+
 @test()
 def test_insn_query_requires_scope_by_default():
     """insn_query rejects broad scans unless allow_broad is set"""
     result = insn_query({"mnem": "call"})
     assert_is_list(result, min_length=1)
     assert result[0].get("error") is not None
+
+
+@test(binary="crackme03.elf")
+def test_insn_query_accepts_mnemonic_and_function_aliases():
+    """insn_query accepts AI-friendly mnemonic/function aliases."""
+    result = insn_query({"mnemonic": "call", "function": "main", "limit": 8})
+    assert_is_list(result, min_length=1)
+    page = result[0]
+    assert page["error"] is None
+    assert page["count"] > 0
 
 
 # ============================================================================
@@ -323,6 +354,20 @@ def test_xrefs_to_field_batch():
 
 
 @test(binary="crackme03.elf")
+def test_xrefs_to_field_handles_imported_typedef_without_error():
+    """xrefs_to_field should not hard-fail on imported typedef-backed UDT members."""
+    from ..api_types import type_inspect
+
+    file_type = type_inspect({"type": "FILE"})
+    if not file_type or not file_type[0].get("exists"):
+        skip_test("current test binary does not expose FILE type info")
+
+    result = xrefs_to_field({"struct": "FILE", "field": "_flags"})
+    assert_is_list(result, min_length=1)
+    assert result[0].get("error") is None
+
+
+@test(binary="crackme03.elf")
 def test_callees_main_contains_expected_targets():
     """callees(main) returns the expected crackme callees."""
     result = callees(CRACKME_MAIN)
@@ -332,6 +377,16 @@ def test_callees_main_contains_expected_targets():
     by_name = {callee["name"]: callee for callee in entry["callees"]}
     assert "check_pw" in by_name
     assert ".printf" in by_name
+    assert by_name["check_pw"]["addr"] == CRACKME_CHECK_PW
+
+
+@test(binary="crackme03.elf")
+def test_callees_by_name_contains_expected_targets():
+    """callees accepts a function name and resolves it to the same function body."""
+    result = callees("main")
+    assert_is_list(result, min_length=1)
+    by_name = {callee["name"]: callee for callee in result[0]["callees"]}
+    assert "check_pw" in by_name
     assert by_name["check_pw"]["addr"] == CRACKME_CHECK_PW
 
 
@@ -385,6 +440,16 @@ def test_basic_blocks_main_matches_known_cfg_shape():
         assert int(block["end"], 16) > int(block["start"], 16)
 
 
+@test(binary="crackme03.elf")
+def test_basic_blocks_by_name_matches_known_cfg_shape():
+    """basic_blocks accepts a function name and resolves to the same CFG."""
+    result = basic_blocks("main")
+    assert_is_list(result, min_length=1)
+    entry = result[0]
+    assert_ok(entry, "blocks")
+    assert entry["blocks"][0]["start"] == CRACKME_MAIN
+
+
 @test()
 def test_basic_blocks_invalid_address():
     """basic_blocks reports a function-not-found error for unmapped roots."""
@@ -394,9 +459,45 @@ def test_basic_blocks_invalid_address():
 
 
 @test(binary="crackme03.elf")
+def test_find_paths_accepts_function_target_and_resolves_callsite_cfg():
+    """find_paths can target a callee function and resolve paths to its callsite blocks."""
+    result = find_paths({"source": CRACKME_MAIN, "target": CRACKME_CHECK_PW})
+    assert_is_list(result, min_length=1)
+    entry = result[0]
+    assert entry["error"] is None
+    assert entry["target_mode"] == "callee"
+    assert entry["reachable"] is True
+    assert_is_list(entry["paths"], min_length=1)
+    assert entry["paths"][0][0] == CRACKME_MAIN
+
+
+@test(binary="typed_fixture.elf")
+def test_find_paths_accepts_function_names_on_typed_fixture():
+    """find_paths resolves function-name source/target pairs to callsite CFG paths."""
+    result = find_paths({"source": "use_wrapper", "target": "sum_point"})
+    assert_is_list(result, min_length=1)
+    entry = result[0]
+    assert entry["error"] is None
+    assert entry["target_mode"] == "callee"
+    assert entry["reachable"] is True
+    assert_is_list(entry["paths"], min_length=1)
+    assert_valid_address(entry["paths"][0][0])
+
+
+@test(binary="crackme03.elf")
 def test_find_string_known_usage_literal():
     """find(string, ...) locates the known crackme usage string."""
     result = find("string", "Need exactly one argument.")
+    assert_is_list(result, min_length=1)
+    entry = result[0]
+    assert entry["error"] is None
+    assert CRACKME_USAGE_STRING in entry["matches"]
+
+
+@test(binary="crackme03.elf")
+def test_find_accepts_json_target_dicts():
+    """find(string, ...) accepts JSON/object target wrappers instead of only raw strings."""
+    result = find("string", '[{"target":"Need exactly one argument."}]')
     assert_is_list(result, min_length=1)
     entry = result[0]
     assert entry["error"] is None
@@ -468,6 +569,15 @@ def test_export_funcs_c_header_contains_main_prototype():
     assert "Auto-generated by IDA Pro MCP" in result["content"]
 
 
+@test(binary="crackme03.elf")
+def test_export_funcs_prototypes_by_name():
+    """export_funcs(prototypes) accepts a function name."""
+    result = export_funcs("main", format="prototypes")
+    assert result["format"] == "prototypes"
+    assert_is_list(result["functions"], min_length=1)
+    assert result["functions"][0]["name"] == "main"
+
+
 @test(binary="typed_fixture.elf")
 def test_export_funcs_prototypes_format():
     """export_funcs(prototypes) returns a compact prototype list for typed_fixture."""
@@ -505,6 +615,16 @@ def test_callgraph_main_contains_expected_nodes():
         assert_valid_address(edge["from"])
         assert_valid_address(edge["to"])
         assert edge["type"] == "call"
+
+
+@test(binary="crackme03.elf")
+def test_callgraph_by_name_contains_expected_nodes():
+    """callgraph accepts a function name and resolves it to the same root."""
+    result = callgraph("main", max_depth=1)
+    assert_is_list(result, min_length=1)
+    entry = result[0]
+    names = {node["name"] for node in entry["nodes"]}
+    assert {"main", "check_pw"}.issubset(names)
 
 
 @test(binary="typed_fixture.elf")

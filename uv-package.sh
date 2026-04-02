@@ -1,5 +1,6 @@
 #!/bin/bash
-uv run ida-pro-mcp --generate-docs
+set -euo pipefail
+
 rm -rf dist
 uv build
 uv publish

@@ -153,7 +153,14 @@ def get_global_variable_value_internal(ea: int) -> str:
     from .sync import IDAError
 
     tif = ida_typeinf.tinfo_t()
+    raw = idaapi.get_strlit_contents(ea, -1, 0)
+    decoded = None
+    if raw:
+        decoded = raw.decode("utf-8", errors="replace").rstrip("\x00").strip()
+
     if not ida_nalt.get_tinfo(tif, ea):
+        if decoded is not None:
+            return f'"{decoded}"'
         if not ida_bytes.has_any_name(ea):
             raise IDAError(f"Failed to get type information for variable at {ea:#x}")
 
@@ -163,12 +170,10 @@ def get_global_variable_value_internal(ea: int) -> str:
     else:
         size = tif.get_size()
 
-    if size == 0 and tif.is_array() and tif.get_array_element().is_decl_char():
-        raw = idaapi.get_strlit_contents(ea, -1, 0)
-        if not raw:
+    if tif.is_array() and tif.get_array_element().is_decl_char():
+        if decoded is None:
             return '""'
-        return_string = raw.decode("utf-8", errors="replace").strip()
-        return f'"{return_string}"'
+        return f'"{decoded}"'
     elif size == 1:
         return hex(ida_bytes.get_byte(ea))
     elif size == 2:

@@ -8,7 +8,7 @@ Architecture:
 - mcp.py: MCP protocol server (HTTP/SSE)
 - sync.py: IDA synchronization decorator (@idasync)
 - utils.py: Shared helpers and TypedDict definitions
-- api_*.py: Modular API implementations (71 tools + 24 resources)
+- api_*.py: Modular API implementations
 """
 
 # Ignore SIGPIPE to prevent IDA from being killed when an MCP client
@@ -36,6 +36,15 @@ from . import api_python
 from . import api_resources
 from . import api_survey
 from . import api_composite
+from . import api_workflow
+from . import api_obfuscation
+from . import api_strings
+from . import api_dynamic
+from . import api_malware
+from . import api_audit
+from . import api_types_recovery
+from . import api_project
+from . import api_compat
 
 # Re-export key components for external use
 from .sync import idasync, IDAError, IDASyncError, CancelledError
@@ -60,6 +69,15 @@ __all__ = [
     "api_resources",
     "api_survey",
     "api_composite",
+    "api_workflow",
+    "api_obfuscation",
+    "api_strings",
+    "api_dynamic",
+    "api_malware",
+    "api_audit",
+    "api_types_recovery",
+    "api_project",
+    "api_compat",
     # Re-exported components
     "idasync",
     "IDAError",

@@ -9,6 +9,8 @@ This module provides comprehensive debugging functionality including:
 """
 
 import os
+import sys
+import time
 from typing import Annotated
 
 import ida_dbg
@@ -27,6 +29,7 @@ from .utils import (
     BreakpointOp,
     MemoryRead,
     MemoryPatch,
+    coerce_bool,
     normalize_list_input,
     normalize_dict_list,
     parse_address,
@@ -145,11 +148,63 @@ def list_breakpoints():
             breakpoints.append(
                 Breakpoint(
                     addr=hex(bpt.ea),
-                    enabled=bpt.flags & ida_dbg.BPT_ENABLED,
+                    enabled=bool(bpt.flags & ida_dbg.BPT_ENABLED),
                     condition=str(bpt.condition) if bpt.condition else None,
                 )
             )
     return breakpoints
+
+
+def _load_default_debugger_if_needed() -> bool:
+    """Best-effort debugger autoload for local user-mode sessions.
+
+    Some IDA sessions start without an active debugger selected. In that state,
+    `start_process()` may fail even though the input binary is locally runnable.
+    This helper keeps the fallback conservative: it only tries a short,
+    platform-biased list of common local debugger names and reports success as
+    soon as one loads.
+    """
+
+    if ida_idd.get_dbg():
+        return True
+
+    if sys.platform.startswith("linux"):
+        candidates = ["linux", "linux64", "gdb"]
+    elif sys.platform == "darwin":
+        candidates = ["mac", "macosx", "gdb"]
+    elif sys.platform.startswith("win"):
+        candidates = ["win32", "win64", "windbg"]
+    else:
+        candidates = ["gdb"]
+
+    for name in candidates:
+        try:
+            if ida_dbg.load_debugger(name, False):
+                return True
+        except Exception:
+            continue
+
+    return ida_idd.get_dbg() is not None
+
+
+def _wait_for_ip(timeout_sec: float = 3.0, poll_interval_sec: float = 0.05):
+    """Wait briefly for the debugger to publish a current IP.
+
+    In some backends `start_process()` succeeds before the first suspend event
+    has fully propagated, so `get_ip_val()` can transiently return `None`.
+    """
+
+    deadline = time.monotonic() + max(timeout_sec, 0.0)
+    while time.monotonic() <= deadline:
+        ip = ida_dbg.get_ip_val()
+        if ip is not None:
+            return ip
+        try:
+            ida_dbg.wait_for_next_event(ida_dbg.WFNE_SUSP, 1)
+        except Exception:
+            pass
+        time.sleep(max(poll_interval_sec, 0.0))
+    return ida_dbg.get_ip_val()
 
 
 # ============================================================================
@@ -163,18 +218,33 @@ def list_breakpoints():
 @idasync
 def dbg_start():
     """Start debugger session for current target."""
+    _load_default_debugger_if_needed()
+
+    auto_added_bps: list[int] = []
     if len(list_breakpoints()) == 0:
         for i in range(ida_entry.get_entry_qty()):
             ordinal = ida_entry.get_entry_ordinal(i)
             addr = ida_entry.get_entry(ordinal)
             if addr != ida_idaapi.BADADDR:
-                ida_dbg.add_bpt(addr, 0, idaapi.BPT_SOFT)
+                if ida_dbg.add_bpt(addr, 0, idaapi.BPT_SOFT):
+                    auto_added_bps.append(addr)
 
-    if idaapi.start_process("", "", "") == 1:
-        ip = ida_dbg.get_ip_val()
-        if ip is not None:
-            return hex(ip)
-    raise IDAError("Failed to start debugger")
+    start_result = idaapi.start_process("", "", "")
+    ip = _wait_for_ip()
+    if ip is not None:
+        return hex(ip)
+
+    for addr in auto_added_bps:
+        try:
+            idaapi.del_bpt(addr)
+        except Exception:
+            pass
+
+    dbg = ida_idd.get_dbg()
+    dbg_name = getattr(dbg, "name", None) if dbg else None
+    raise IDAError(
+        f"Failed to start debugger (start_process={start_result!r}, debugger={dbg_name!r})"
+    )
 
 
 @ext("dbg")
@@ -328,7 +398,7 @@ def dbg_toggle_bp(items: list[BreakpointOp] | BreakpointOp) -> list[dict]:
     results = []
     for item in items:
         addr = item.get("addr", "")
-        enable = item.get("enabled", True)
+        enable = coerce_bool(item.get("enabled", True), default=True)
 
         try:
             ea = parse_address(addr)
@@ -495,44 +565,42 @@ def dbg_regs_named(
 @idasync
 def dbg_stacktrace() -> list[dict[str, str]]:
     """Return current call stack with module and symbol context."""
+    dbg_ensure_running()
+
     callstack = []
-    try:
-        tid = ida_dbg.get_current_thread()
-        trace = ida_idd.call_stack_t()
+    tid = ida_dbg.get_current_thread()
+    trace = ida_idd.call_stack_t()
 
-        if not ida_dbg.collect_stack_trace(tid, trace):
-            return []
-        for frame in trace:
-            frame_info = {
-                "addr": hex(frame.callea),
-            }
-            try:
-                module_info = ida_idd.modinfo_t()
-                if ida_dbg.get_module_info(frame.callea, module_info):
-                    frame_info["module"] = os.path.basename(module_info.name)
-                else:
-                    frame_info["module"] = "<unknown>"
+    if not ida_dbg.collect_stack_trace(tid, trace):
+        return []
+    for frame in trace:
+        frame_info = {
+            "addr": hex(frame.callea),
+        }
+        try:
+            module_info = ida_idd.modinfo_t()
+            if ida_dbg.get_module_info(frame.callea, module_info):
+                frame_info["module"] = os.path.basename(module_info.name)
+            else:
+                frame_info["module"] = "<unknown>"
 
-                name = (
-                    ida_name.get_nice_colored_name(
-                        frame.callea,
-                        ida_name.GNCN_NOCOLOR
-                        | ida_name.GNCN_NOLABEL
-                        | ida_name.GNCN_NOSEG
-                        | ida_name.GNCN_PREFDBG,
-                    )
-                    or "<unnamed>"
+            name = (
+                ida_name.get_nice_colored_name(
+                    frame.callea,
+                    ida_name.GNCN_NOCOLOR
+                    | ida_name.GNCN_NOLABEL
+                    | ida_name.GNCN_NOSEG
+                    | ida_name.GNCN_PREFDBG,
                 )
-                frame_info["symbol"] = name
+                or "<unnamed>"
+            )
+            frame_info["symbol"] = name
 
-            except Exception as e:
-                frame_info["module"] = "<error>"
-                frame_info["symbol"] = str(e)
+        except Exception as e:
+            frame_info["module"] = "<error>"
+            frame_info["symbol"] = str(e)
 
-            callstack.append(frame_info)
-
-    except Exception:
-        pass
+        callstack.append(frame_info)
     return callstack
 
 

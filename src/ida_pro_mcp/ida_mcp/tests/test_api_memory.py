@@ -19,6 +19,7 @@ from ..api_memory import (
     get_int,
     get_string,
     get_global_value,
+    get_global_variable_value_internal,
     patch,
     put_int,
 )
@@ -230,3 +231,28 @@ def test_get_global_value_not_found():
     result = get_global_value("definitely_not_a_global_symbol")
     assert_is_list(result, min_length=1)
     assert_error(result[0], contains="Not found")
+
+
+@test()
+def test_get_global_value_internal_falls_back_to_named_string_without_tinfo():
+    """Named string literals still render as strings even when type info is absent."""
+    from .. import api_memory
+    import ida_nalt
+
+    original_get_tinfo = ida_nalt.get_tinfo
+    original_has_any_name = api_memory.ida_bytes.has_any_name
+    original_get_item_size = api_memory.ida_bytes.get_item_size
+    original_get_strlit_contents = api_memory.idaapi.get_strlit_contents
+
+    try:
+        ida_nalt.get_tinfo = lambda *_args: False
+        api_memory.ida_bytes.has_any_name = lambda _ea: True
+        api_memory.ida_bytes.get_item_size = lambda _ea: 0
+        api_memory.idaapi.get_strlit_contents = lambda *_args: b"fallback-string"
+
+        assert get_global_variable_value_internal(0x401000) == '"fallback-string"'
+    finally:
+        ida_nalt.get_tinfo = original_get_tinfo
+        api_memory.ida_bytes.has_any_name = original_has_any_name
+        api_memory.ida_bytes.get_item_size = original_get_item_size
+        api_memory.idaapi.get_strlit_contents = original_get_strlit_contents

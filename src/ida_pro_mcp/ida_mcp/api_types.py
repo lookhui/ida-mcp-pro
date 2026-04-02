@@ -11,6 +11,7 @@ import idaapi
 from .rpc import tool
 from .sync import idasync
 from .utils import (
+    coalesce_mapping_value,
     normalize_list_input,
     normalize_dict_list,
     paginate,
@@ -372,6 +373,7 @@ def search_structs(
 ) -> list[dict]:
     """Search local structs/unions by name pattern."""
     results = []
+    seen: set[str] = set()
     limit = compat.get_ordinal_limit()
 
     for ordinal in range(1, limit):
@@ -379,27 +381,88 @@ def search_structs(
         if tif.get_numbered_type(None, ordinal):
             type_name: str = tif.get_type_name()
             if type_name and filter.lower() in type_name.lower():
-                if tif.is_udt():
-                    udt_data = ida_typeinf.udt_type_data_t()
-                    cardinality = 0
-                    if tif.get_udt_details(udt_data):
-                        cardinality = udt_data.size()
+                row = _build_struct_search_row(type_name, tif, ordinal=ordinal)
+                if row:
+                    results.append(row)
+                    seen.add(type_name)
 
-                    results.append(
-                        {
-                            "name": type_name,
-                            "size": tif.get_size(),
-                            "cardinality": cardinality,
-                            "is_union": (
-                                udt_data.is_union
-                                if tif.get_udt_details(udt_data)
-                                else False
-                            ),
-                            "ordinal": ordinal,
-                        }
-                    )
+    if not results:
+        try:
+            tif = get_type_by_name(filter)
+            type_name = tif.get_type_name() or filter
+            row = _build_struct_search_row(type_name, tif, ordinal=0)
+            if row and type_name not in seen:
+                results.append(row)
+        except Exception:
+            pass
 
     return results
+
+
+def _build_struct_search_row(type_name: str, tif: ida_typeinf.tinfo_t, *, ordinal: int) -> dict | None:
+    if not tif.is_udt():
+        return None
+
+    udt_data = ida_typeinf.udt_type_data_t()
+    cardinality = 0
+    is_union = False
+    if tif.get_udt_details(udt_data):
+        cardinality = udt_data.size()
+        is_union = bool(udt_data.is_union)
+
+    row = {
+        "name": type_name,
+        "size": tif.get_size(),
+        "cardinality": cardinality,
+        "is_union": is_union,
+        "ordinal": ordinal,
+        "kind": "typedef" if tif.is_typedef() else ("union" if is_union else "struct"),
+    }
+    final_name = tif.get_final_type_name() if tif.is_typedef() else None
+    if final_name and final_name != type_name:
+        row["alias_of"] = final_name
+    return row
+
+
+def _normalize_type_query_item(query: dict) -> dict:
+    normalized = dict(query)
+    normalized["filter"] = coalesce_mapping_value(
+        normalized, "filter", "name_contains", "pattern", "query"
+    )
+    normalized["count"] = coalesce_mapping_value(normalized, "count", "limit", default=100)
+    normalized["offset"] = coalesce_mapping_value(normalized, "offset", "start_index", default=0)
+    return normalized
+
+
+def _normalize_type_inspect_item(query: dict) -> dict:
+    normalized = dict(query)
+    normalized["name"] = coalesce_mapping_value(normalized, "name", "type", "query")
+    return normalized
+
+
+def _maybe_get_exact_named_type_row(filter_pattern: str, kind: str) -> dict | None:
+    if not filter_pattern:
+        return None
+    if any(ch in filter_pattern for ch in "*?[]"):
+        return None
+    if filter_pattern.startswith("/") and filter_pattern.count("/") >= 2:
+        return None
+
+    try:
+        tif = get_type_by_name(filter_pattern)
+    except Exception:
+        return None
+
+    if not _type_matches_kind(kind, tif):
+        return None
+
+    return {
+        "ordinal": 0,
+        "name": tif.get_type_name() or filter_pattern,
+        "size": tif.get_size(),
+        "kind": _type_kind(tif),
+        "_tif": tif,
+    }
 
 
 def _type_kind(tif: ida_typeinf.tinfo_t) -> str:
@@ -499,6 +562,7 @@ def type_query(
 
     results: list[dict] = []
     for query in queries:
+        query = _normalize_type_query_item(query)
         filter_pattern = str(query.get("filter", "") or "")
         kind = str(query.get("kind", "any") or "any").lower()
         if kind not in {"any", "struct", "union", "enum", "typedef", "func", "ptr", "udt"}:
@@ -529,6 +593,9 @@ def type_query(
 
         if filter_pattern:
             filtered = pattern_filter(filtered, filter_pattern, "name")
+            exact_row = _maybe_get_exact_named_type_row(filter_pattern, kind)
+            if exact_row and not any(row["name"] == exact_row["name"] for row in filtered):
+                filtered.append(exact_row)
 
         if sort_by == "size":
             filtered.sort(key=lambda r: int(r.get("size", 0) or 0), reverse=descending)
@@ -630,7 +697,8 @@ def type_inspect(
     results = []
 
     for query in queries:
-        name = (query.get("name") or "").strip()
+        query = _normalize_type_inspect_item(query)
+        name = str(query.get("name") or "").strip()
         include_members = bool(query.get("include_members", False))
         max_members = int(query.get("max_members", 128) or 128)
         if max_members < 0:
@@ -649,12 +717,15 @@ def type_inspect(
             continue
 
         try:
-            tif = ida_typeinf.tinfo_t()
-            if not tif.get_named_type(None, name):
-                results.append(
-                    {"name": name, "exists": False, "error": f"Type not found: {name}"}
-                )
-                continue
+            try:
+                tif = get_type_by_name(name)
+            except Exception:
+                tif = ida_typeinf.tinfo_t()
+                if not tif.get_named_type(None, name):
+                    results.append(
+                        {"name": name, "exists": False, "error": f"Type not found: {name}"}
+                    )
+                    continue
 
             info = {
                 "name": name,

@@ -27,6 +27,7 @@ from ..api_types import (
 
 
 TEST_STRUCT_NAME = "__TestStruct__"
+TEST_STRUCT_ALIAS = "__TestStructAlias__"
 NAME_RESOLUTION_STRUCT = "__NameResolutionTest__"
 CRACKME_DSO_HANDLE = "0x4008"
 TYPE_APPLY_SIGNATURE = "int"
@@ -68,6 +69,19 @@ def _require_any_function() -> str:
     if not fn_addr:
         skip_test("binary has no functions")
     return fn_addr
+
+
+def create_test_struct_alias() -> bool:
+    """Create a deterministic typedef alias for the test struct."""
+    if not create_test_struct(TEST_STRUCT_NAME):
+        return False
+
+    result = declare_type(f"typedef {TEST_STRUCT_NAME} {TEST_STRUCT_ALIAS};")
+    if result and result[0].get("ok"):
+        return True
+
+    search_result = search_structs(TEST_STRUCT_ALIAS)
+    return bool(search_result and any(s["name"] == TEST_STRUCT_ALIAS for s in search_result))
 
 
 @test()
@@ -200,6 +214,20 @@ def test_search_structs_pattern_no_match():
     assert len(result) == 0
 
 
+@test()
+def test_search_structs_exact_typedef_alias_match():
+    """search_structs can resolve an exact typedef-backed struct alias."""
+    if not create_test_struct_alias():
+        skip_test("failed to declare typedef alias")
+
+    result = search_structs(TEST_STRUCT_ALIAS)
+    assert_is_list(result, min_length=1)
+    alias = next((item for item in result if item["name"] == TEST_STRUCT_ALIAS), None)
+    assert alias is not None
+    assert alias["kind"] == "typedef"
+    assert alias.get("alias_of") == TEST_STRUCT_NAME
+
+
 @test(binary="typed_fixture.elf")
 def test_search_structs_exact_wrapper_match():
     """search_structs finds the exact Wrapper struct in the typed fixture."""
@@ -235,6 +263,22 @@ def test_type_query():
         assert "name" in page["data"][0]
         assert "size" in page["data"][0]
         assert "kind" in page["data"][0]
+
+
+@test()
+def test_type_query_accepts_name_contains_alias():
+    """type_query accepts AI-friendly filter aliases."""
+    result = type_query({"name_contains": "int", "limit": 10, "include_decl": False})
+    assert_is_list(result, min_length=1)
+    assert result[0]["error"] is None
+
+
+@test()
+def test_type_inspect_accepts_type_alias():
+    """type_inspect accepts the type alias instead of only name."""
+    result = type_inspect({"type": "int"})
+    assert_is_list(result, min_length=1)
+    assert result[0]["exists"] is True
 
 
 @test()

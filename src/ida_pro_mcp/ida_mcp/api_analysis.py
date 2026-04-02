@@ -15,7 +15,10 @@ import ida_ua
 import ida_name
 from .rpc import tool
 from .sync import idasync, tool_timeout, IDAError
+from .analysis_helpers import resolve_function_start
 from .utils import (
+    coalesce_mapping_value,
+    get_type_by_name,
     parse_address,
     normalize_list_input,
     normalize_dict_list,
@@ -37,6 +40,7 @@ from .utils import (
     DisassemblyFunction,
     Xref,
     BasicBlock,
+    PathQuery,
     StructFieldQuery,
     XrefQuery,
     InsnPattern,
@@ -50,6 +54,16 @@ from . import compat
 # ============================================================================
 
 _IMM_SCAN_BACK_MAX = 15
+
+
+def _resolve_function_query(query: str | int) -> int:
+    """Resolve a function address or name to its start EA."""
+
+    ea, err = resolve_function_start(query)
+    if err:
+        raise IDAError(err)
+    assert ea is not None
+    return ea
 
 
 def _raw_bin_search(
@@ -197,6 +211,64 @@ def _parse_optional_int(value: object, field: str) -> int | None:
         raise ValueError(f"{field} must be an integer") from e
 
 
+def _normalize_xref_query_item(query: dict) -> dict:
+    normalized = dict(query)
+    normalized["query"] = coalesce_mapping_value(
+        normalized, "query", "target", "addr", "address", "name", "symbol"
+    )
+    normalized["xref_type"] = coalesce_mapping_value(
+        normalized, "xref_type", "type", "ref_type", default="any"
+    )
+    normalized["count"] = coalesce_mapping_value(normalized, "count", "limit", default=200)
+    normalized["offset"] = coalesce_mapping_value(normalized, "offset", "start_index", default=0)
+    return normalized
+
+
+def _normalize_insn_pattern_item(pattern: dict) -> dict:
+    normalized = dict(pattern)
+    normalized["mnem"] = coalesce_mapping_value(
+        normalized, "mnem", "mnemonic", "opcode", "instruction"
+    )
+    normalized["func"] = coalesce_mapping_value(
+        normalized, "func", "function", "function_addr", "function_name"
+    )
+    normalized["count"] = coalesce_mapping_value(normalized, "count", "limit", default=100)
+    normalized["offset"] = coalesce_mapping_value(normalized, "offset", "start_index", default=0)
+    return normalized
+
+
+def _normalize_path_query_item(query: dict) -> dict:
+    normalized = dict(query)
+    normalized["source"] = coalesce_mapping_value(
+        normalized, "source", "src", "from", "start", "entry"
+    )
+    normalized["target"] = coalesce_mapping_value(
+        normalized, "target", "dst", "to", "end", "exit"
+    )
+    normalized["max_paths"] = coalesce_mapping_value(
+        normalized, "max_paths", "limit", default=10
+    )
+    normalized["max_depth"] = coalesce_mapping_value(
+        normalized, "max_depth", "depth", default=20
+    )
+    return normalized
+
+
+def _normalize_find_targets(targets: list[str | int] | str | int) -> list[str | int]:
+    normalized = []
+    for item in normalize_list_input(targets):
+        if isinstance(item, dict):
+            target = coalesce_mapping_value(
+                item, "target", "text", "value", "query", "addr", "address", "name"
+            )
+            if target is not None:
+                normalized.append(target)
+            continue
+        if item is not None:
+            normalized.append(item)
+    return normalized
+
+
 def _resolve_function_start(query: object) -> tuple[int | None, str | None]:
     q = str(query or "").strip()
     if not q:
@@ -213,8 +285,23 @@ def _resolve_function_start(query: object) -> tuple[int | None, str | None]:
 
     func = idaapi.get_func(ea)
     if not func:
-        return None, f"Not a function: {q}"
+        return None, f"Function not found at {q}"
     return func.start_ea, None
+
+
+def _resolve_query_ea(query: object, field: str) -> int:
+    q = str(query or "").strip()
+    if not q:
+        raise ValueError(f"{field} is required")
+
+    try:
+        ea = parse_address(q)
+    except Exception:
+        ea = idaapi.get_name_ea(idaapi.BADADDR, q)
+
+    if ea == idaapi.BADADDR:
+        raise ValueError(f"Failed to resolve {field}: {q}")
+    return ea
 
 
 def _limit_items(items: list, limit: int) -> tuple[list, bool]:
@@ -258,6 +345,75 @@ def _collect_basic_blocks_limited(
             )
         )
     return blocks, truncated
+
+
+def _find_block_containing_ea(
+    blocks: list["idaapi.BasicBlock"], ea: int
+) -> "idaapi.BasicBlock | None":
+    for block in blocks:
+        if block.start_ea <= ea < block.end_ea:
+            return block
+    return None
+
+
+def _find_blocks_calling_function(
+    func: ida_funcs.func_t, blocks: list["idaapi.BasicBlock"], target_start: int
+) -> list["idaapi.BasicBlock"]:
+    hits: list["idaapi.BasicBlock"] = []
+    seen_ids: set[int] = set()
+
+    for block in blocks:
+        ea = block.start_ea
+        while ea < block.end_ea:
+            if any(
+                (
+                    callee := idaapi.get_func(xref)
+                )
+                and callee.start_ea == target_start
+                for xref in idautils.CodeRefsFrom(ea, 0)
+            ):
+                if block.id not in seen_ids:
+                    hits.append(block)
+                    seen_ids.add(block.id)
+                break
+
+            next_ea = _next_head(ea, block.end_ea)
+            if next_ea == idaapi.BADADDR:
+                break
+            ea = next_ea
+
+    return hits
+
+
+def _enumerate_cfg_paths(
+    source_block: "idaapi.BasicBlock",
+    target_blocks: list["idaapi.BasicBlock"],
+    max_paths: int,
+    max_depth: int,
+) -> list[list[str]]:
+    target_ids = {block.id for block in target_blocks}
+    paths: list[list[str]] = []
+    queue: list[tuple[list["idaapi.BasicBlock"], set[int]]] = [
+        ([source_block], {source_block.id})
+    ]
+
+    while queue and len(paths) < max_paths:
+        path, visited = queue.pop(0)
+        current = path[-1]
+
+        if current.id in target_ids:
+            paths.append([hex(block.start_ea) for block in path])
+            continue
+
+        if len(path) >= max_depth:
+            continue
+
+        for succ in current.succs():
+            if succ.id in visited:
+                continue
+            queue.append((path + [succ], visited | {succ.id}))
+
+    return paths
 
 
 def _collect_callees_for_function(func: ida_funcs.func_t) -> list[dict]:
@@ -930,6 +1086,7 @@ def xref_query(
 
     results: list[dict] = []
     for query in queries:
+        query = _normalize_xref_query_item(query)
         q = str(query.get("query", "")).strip()
         direction = str(query.get("direction", "both") or "both").lower()
         xref_type = str(query.get("xref_type", "any") or "any").lower()
@@ -1041,31 +1198,20 @@ def xref_query(
 @idasync
 def xrefs_to_field(queries: list[StructFieldQuery] | StructFieldQuery) -> list[dict]:
     """Get cross-references to structure fields"""
-    if isinstance(queries, dict):
-        queries = [queries]
+    queries = normalize_dict_list(queries)
 
     results = []
-    til = ida_typeinf.get_idati()
-    if not til:
-        return [
-            {
-                "struct": q.get("struct"),
-                "field": q.get("field"),
-                "xrefs": [],
-                "error": "Failed to retrieve type library",
-            }
-            for q in queries
-        ]
-
     for query in queries:
-        struct_name = query.get("struct", "")
-        field_name = query.get("field", "")
+        struct_name = str(
+            coalesce_mapping_value(query, "struct", "structure", "type", default="")
+        ).strip()
+        field_name = str(
+            coalesce_mapping_value(query, "field", "member", "udm", default="")
+        ).strip()
 
         try:
-            tif = ida_typeinf.tinfo_t()
-            if not tif.get_named_type(
-                til, struct_name, ida_typeinf.BTF_STRUCT, True, False
-            ):
+            tif = get_type_by_name(struct_name)
+            if not (tif.is_udt() or tif.is_typedef()):
                 results.append(
                     {
                         "struct": struct_name,
@@ -1076,8 +1222,8 @@ def xrefs_to_field(queries: list[StructFieldQuery] | StructFieldQuery) -> list[d
                 )
                 continue
 
-            idx = ida_typeinf.get_udm_by_fullname(None, struct_name + "." + field_name)
-            if idx == -1:
+            idx, udm = tif.get_udm(field_name)
+            if idx == -1 or udm is None:
                 results.append(
                     {
                         "struct": struct_name,
@@ -1088,29 +1234,23 @@ def xrefs_to_field(queries: list[StructFieldQuery] | StructFieldQuery) -> list[d
                 )
                 continue
 
-            tid = tif.get_udm_tid(idx)
-            if tid == ida_idaapi.BADADDR:
-                results.append(
-                    {
-                        "struct": struct_name,
-                        "field": field_name,
-                        "xrefs": [],
-                        "error": "Unable to get tid",
-                    }
-                )
-                continue
-
             xrefs = []
-            xref: ida_xref.xrefblk_t
-            for xref in idautils.XrefsTo(tid):
-                xrefs += [
-                    Xref(
-                        addr=hex(xref.frm),
-                        type="code" if xref.iscode else "data",
-                        fn=get_function(xref.frm, raise_error=False),
-                    )
-                ]
-            results.append({"struct": struct_name, "field": field_name, "xrefs": xrefs})
+            tid = tif.get_udm_tid(idx)
+            if tid != ida_idaapi.BADADDR:
+                xref: ida_xref.xrefblk_t
+                for xref in idautils.XrefsTo(tid):
+                    xrefs += [
+                        Xref(
+                            addr=hex(xref.frm),
+                            type="code" if xref.iscode else "data",
+                            fn=get_function(xref.frm, raise_error=False),
+                        )
+                    ]
+
+            result = {"struct": struct_name, "field": field_name, "xrefs": xrefs}
+            if tid == ida_idaapi.BADADDR:
+                result["note"] = "Field metadata does not expose a dedicated tid in this database"
+            results.append(result)
         except Exception as e:
             results.append(
                 {
@@ -1145,7 +1285,7 @@ def callees(
 
     for fn_addr in addrs:
         try:
-            func_start = parse_address(fn_addr)
+            func_start = _resolve_function_query(fn_addr)
             func = idaapi.get_func(func_start)
             if not func:
                 results.append(
@@ -1318,7 +1458,7 @@ def basic_blocks(
     results = []
     for fn_addr in addrs:
         try:
-            ea = parse_address(fn_addr)
+            ea = _resolve_function_query(fn_addr)
             func = idaapi.get_func(ea)
             if not func:
                 results.append(
@@ -1375,6 +1515,108 @@ def basic_blocks(
     return results
 
 
+@tool
+@idasync
+def find_paths(
+    queries: Annotated[
+        list[PathQuery] | PathQuery,
+        "Source/target address pairs for CFG path discovery inside a function",
+    ],
+) -> list[dict]:
+    """Find CFG paths between addresses, or to callsites of a target function."""
+    queries = normalize_dict_list(queries)
+    results = []
+
+    for query in queries:
+        query = _normalize_path_query_item(query)
+        source_text = str(query.get("source", "") or "").strip()
+        target_text = str(query.get("target", "") or "").strip()
+        max_paths = _clamp_int(query.get("max_paths", 10), 10, 1, 100)
+        max_depth = _clamp_int(query.get("max_depth", 20), 20, 1, 200)
+
+        try:
+            source = _resolve_query_ea(source_text, "source")
+            target = _resolve_query_ea(target_text, "target")
+
+            func = idaapi.get_func(source)
+            if not func:
+                results.append(
+                    {
+                        "source": source_text,
+                        "target": target_text,
+                        "paths": [],
+                        "reachable": False,
+                        "error": "Source not in a function",
+                    }
+                )
+                continue
+
+            blocks = list(idaapi.FlowChart(func))
+            source_block = _find_block_containing_ea(blocks, source)
+            if source_block is None:
+                results.append(
+                    {
+                        "source": source_text,
+                        "target": target_text,
+                        "paths": [],
+                        "reachable": False,
+                        "error": "Could not find a source basic block",
+                    }
+                )
+                continue
+
+            target_blocks: list["idaapi.BasicBlock"] = []
+            target_mode = "address"
+
+            target_block = _find_block_containing_ea(blocks, target)
+            if target_block is not None:
+                target_blocks = [target_block]
+            else:
+                target_func = idaapi.get_func(target)
+                if target_func and target_func.start_ea != func.start_ea:
+                    target_blocks = _find_blocks_calling_function(
+                        func, blocks, target_func.start_ea
+                    )
+                    target_mode = "callee"
+
+            if not target_blocks:
+                results.append(
+                    {
+                        "source": source_text,
+                        "target": target_text,
+                        "paths": [],
+                        "reachable": False,
+                        "target_mode": target_mode,
+                        "error": "Could not find target basic blocks in source function CFG",
+                    }
+                )
+                continue
+
+            paths = _enumerate_cfg_paths(source_block, target_blocks, max_paths, max_depth)
+            results.append(
+                {
+                    "source": source_text,
+                    "target": target_text,
+                    "paths": paths,
+                    "reachable": len(paths) > 0,
+                    "target_mode": target_mode,
+                    "error": None,
+                }
+            )
+        except Exception as e:
+            results.append(
+                {
+                    "source": source_text,
+                    "target": target_text,
+                    "paths": [],
+                    "reachable": False,
+                    "error": str(e),
+                }
+            )
+
+    return results
+
+
 # ============================================================================
 # Search Operations
 # ============================================================================
@@ -1393,8 +1635,10 @@ def find(
     offset: Annotated[int, "Skip first N matches (default: 0)"] = 0,
 ) -> list[dict]:
     """Search strings/immediates/refs for targets with offset/limit pagination."""
-    if not isinstance(targets, list):
-        targets = [targets]
+    raw_targets = targets
+    targets = _normalize_find_targets(targets)
+    if not targets and isinstance(raw_targets, str) and not raw_targets.strip():
+        targets = [""]
 
     # Enforce max limit to prevent token overflow
     if limit <= 0 or limit > 10000:
@@ -1623,7 +1867,7 @@ def _resolve_insn_scan_ranges(
 
     if func_addr is not None:
         try:
-            ea = parse_address(func_addr)
+            ea = _resolve_function_query(func_addr)
             func = idaapi.get_func(ea)
             if not func:
                 return [], f"Function not found at {func_addr}"
@@ -1783,6 +2027,7 @@ def insn_query(
 
     results: list[dict] = []
     for pattern in queries:
+        pattern = _normalize_insn_pattern_item(pattern)
         mnem = str(pattern.get("mnem", "") or "").strip().lower()
         if mnem == "*":
             mnem = ""
@@ -1903,7 +2148,7 @@ def export_funcs(
 
     for addr in addrs:
         try:
-            ea = parse_address(addr)
+            ea = _resolve_function_query(addr)
             func = idaapi.get_func(ea)
             if not func:
                 results.append({"addr": addr, "error": "Function not found"})
@@ -1984,7 +2229,7 @@ def callgraph(
 
     for root in roots:
         try:
-            ea = parse_address(root)
+            ea = _resolve_function_query(root)
             func = idaapi.get_func(ea)
             if not func:
                 results.append(
